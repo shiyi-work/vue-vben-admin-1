@@ -1,0 +1,90 @@
+name: Project PR CI
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+  merge_group:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: project-pr-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Project PR CI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: 检出待合并的提交
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 校验提交与项目内容
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # 对照 pnpm 工作区、锁文件和各包声明。只解析当前仓库使用的块式格式。
+          python3 -I -B - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          workspace = Path("pnpm-workspace.yaml").read_text(encoding="utf-8")
+          lock = Path("pnpm-lock.yaml").read_text(encoding="utf-8")
+          root = json.loads(Path("package.json").read_text(encoding="utf-8"))
+          if not root.get("packageManager", "").startswith("pnpm@") or not re.search(
+              r"""^lockfileVersion: ['"]?9\.0['"]?\s*$""", lock, re.M
+          ):
+              raise SystemExit("需要重新核实 pnpm 或锁文件格式")
+          if not all(root.get("scripts", {}).get(task) for task in ("build", "test:unit", "check:type")):
+              raise SystemExit("缺少构建、测试或类型检查命令")
+
+          # 仅检查实际纳入工作区的包，排除历史归档和未发布的备份。
+          packages = {".": root}
+          patterns = workspace.split("packages:\n", 1)[1].split("\n\n", 1)[0]
+          for line in patterns.splitlines():
+              match = re.fullmatch(r"  - ([@a-zA-Z0-9_*/.-]+)", line)
+              if not match or ".." in line or match[1].startswith("/") or "**" in line:
+                  raise SystemExit("无法安全解析工作区路径")
+              for manifest in Path(".").glob(match[1] + "/package.json"):
+                  if not manifest.resolve().is_relative_to(Path.cwd()):
+                      raise SystemExit("包清单越出工作区")
+                  packages[manifest.parent.as_posix()] = json.loads(manifest.read_text(encoding="utf-8"))
+          names = {pkg["name"] for pkg in packages.values()}
+          if len(names) != len(packages) or "apps/web-antd" not in packages:
+              raise SystemExit("工作区包名重复或缺少应用入口")
+
+          # 校验依赖名称与分类，不把 catalog 或 overrides 展开的版本误判为冲突。
+          importers = lock.split("\nimporters:\n", 1)[1].split("\npackages:\n", 1)[0]
+          locked = {}
+          for line in importers.splitlines():
+              if not line.endswith(":"):
+                  continue
+              indent = len(line) - len(line.lstrip())
+              key = line.strip()[:-1].strip("'\"")
+              if indent == 2:
+                  if key in locked:
+                      raise SystemExit("锁文件存在重复的工作区记录")
+                  current = locked[key] = set()
+              elif indent == 4:
+                  group = key
+              elif indent == 6:
+                  current.add((group, key))
+          if packages.keys() != locked.keys():
+              raise SystemExit("工作区清单与锁文件的项目集合不一致")
+          for folder, pkg in packages.items():
+              expected = set()
+              for group in ("dependencies", "devDependencies", "optionalDependencies"):
+                  for name, spec in pkg.get(group, {}).items():
+                      if spec.startswith("workspace:") and name not in names:
+                          raise SystemExit("存在无法解析的内部包引用")
+                      expected.add((group, name))
+              if expected != locked[folder]:
+                  raise SystemExit("项目直接依赖与锁文件不一致")
+          print(f"已核实 {len(packages)} 个工作区项目及 {sum(map(len, locked.values()))} 项依赖")
+          PY
