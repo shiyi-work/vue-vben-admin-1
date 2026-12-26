@@ -23,68 +23,136 @@ jobs:
       - name: 检出待合并的提交
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: 校验提交与项目内容
+        env:
+          QUEUE_SHA: ${{ github.event.merge_group.head_sha }}
         shell: bash
         run: |
+          # 这里核验事件的测试合并提交，不能改用个人源分支的 SHA。
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          # 对照 pnpm 工作区、锁文件和各包声明。只解析当前仓库使用的块式格式。
-          python3 -I -B - <<'PY'
+          if [[ "$GITHUB_EVENT_NAME" == "merge_group" ]]; then
+            test "$GITHUB_SHA" = "$QUEUE_SHA"
+          fi
+          # 仅安装校验过的二进制包，支持 Linux 的 ARM64、x86_64 和本地 Apple 芯片。
+          tools=$(mktemp -d)
+          python3 -I -m venv "$tools/venv"
+          cat > "$tools/requirements.txt" <<'REQ'
+          PyYAML==6.0.5 \
+              --hash=sha256:33484b3c959ab405a3b120f664b0d8eb6aeae302b4e3fe3eab0e558d9eac7b5c \
+              --hash=sha256:aabd838ca752102019b47c6306198daae637831f1baa181ffbeb6d4f14ac612d \
+              --hash=sha256:16aa9de7f6e3f71936a4bd131b00fe968a35c5964ae7a2af6395c69686860426 \
+              --hash=sha256:a4b16f83777eef76db37cc56ff6a00db7a9fd140e3b3eac8e3c10ba8bde7fe9b \
+              --hash=sha256:3979ce0c178aac8e75a6b4f03df9a6fe9d1f0a69b641b820c096ac0c19d96a36 \
+              --hash=sha256:7ff4001d34d9ff63ad938638843db68848258d6c7f5d3590b2fd95ace847002e \
+              --hash=sha256:cc7d000b00dad317f2a7498e5a1dad502aab02e1e174e6bd209e9c7b4eaece4b \
+              --hash=sha256:e89399a0b45571b040cc90c71e88749f99681a15f04e42b74a59181bfbbcd9aa \
+              --hash=sha256:33a42822785818bfb7622680a044ac602ff6552c4fd42b126d6ffeee0829e041 \
+              --hash=sha256:898692e16e960e3fc48a300f4b005b89041eb6381cfbf09a9fdfc8cdbb03daac \
+              --hash=sha256:0f935902142c023cf270be95ea6ef994e733d066bfc6b9f1427060bf46776a53 \
+              --hash=sha256:0ad91b16a4731b59f48a9cf700b05bd47d4d32f12a86ea239c31e7154c435fc6
+          REQ
+          "$tools/venv/bin/python" -I -m pip --isolated --disable-pip-version-check install -q --no-cache-dir --only-binary=:all: --require-hashes -r "$tools/requirements.txt"
+          "$tools/venv/bin/python" -I -B - <<'PY'
           import json
-          import re
           from pathlib import Path
 
-          workspace = Path("pnpm-workspace.yaml").read_text(encoding="utf-8")
-          lock = Path("pnpm-lock.yaml").read_text(encoding="utf-8")
-          root = json.loads(Path("package.json").read_text(encoding="utf-8"))
-          if not root.get("packageManager", "").startswith("pnpm@") or not re.search(
-              r"""^lockfileVersion: ['"]?9\.0['"]?\s*$""", lock, re.M
-          ):
-              raise SystemExit("需要重新核实 pnpm 或锁文件格式")
-          if not all(root.get("scripts", {}).get(task) for task in ("build", "test:unit", "check:type")):
-              raise SystemExit("缺少构建、测试或类型检查命令")
+          import yaml
 
-          # 仅检查实际纳入工作区的包，排除历史归档和未发布的备份。
-          packages = {".": root}
-          patterns = workspace.split("packages:\n", 1)[1].split("\n\n", 1)[0]
-          for line in patterns.splitlines():
-              match = re.fullmatch(r"  - ([@a-zA-Z0-9_*/.-]+)", line)
-              if not match or ".." in line or match[1].startswith("/") or "**" in line:
-                  raise SystemExit("无法安全解析工作区路径")
-              for manifest in Path(".").glob(match[1] + "/package.json"):
-                  if not manifest.resolve().is_relative_to(Path.cwd()):
-                      raise SystemExit("包清单越出工作区")
-                  packages[manifest.parent.as_posix()] = json.loads(manifest.read_text(encoding="utf-8"))
-          names = {pkg["name"] for pkg in packages.values()}
-          if len(names) != len(packages) or "apps/web-antd" not in packages:
-              raise SystemExit("工作区包名重复或缺少应用入口")
 
-          # 校验依赖名称与分类，不把 catalog 或 overrides 展开的版本误判为冲突。
-          importers = lock.split("\nimporters:\n", 1)[1].split("\npackages:\n", 1)[0]
-          locked = {}
-          for line in importers.splitlines():
-              if not line.endswith(":"):
-                  continue
-              indent = len(line) - len(line.lstrip())
-              key = line.strip()[:-1].strip("'\"")
-              if indent == 2:
-                  if key in locked:
-                      raise SystemExit("锁文件存在重复的工作区记录")
-                  current = locked[key] = set()
-              elif indent == 4:
-                  group = key
-              elif indent == 6:
-                  current.add((group, key))
-          if packages.keys() != locked.keys():
-              raise SystemExit("工作区清单与锁文件的项目集合不一致")
-          for folder, pkg in packages.items():
-              expected = set()
-              for group in ("dependencies", "devDependencies", "optionalDependencies"):
-                  for name, spec in pkg.get(group, {}).items():
-                      if spec.startswith("workspace:") and name not in names:
-                          raise SystemExit("存在无法解析的内部包引用")
-                      expected.add((group, name))
-              if expected != locked[folder]:
-                  raise SystemExit("项目直接依赖与锁文件不一致")
-          print(f"已核实 {len(packages)} 个工作区项目及 {sum(map(len, locked.values()))} 项依赖")
+          class Loader(yaml.CBaseLoader):
+              # 保留版本字符串，拒绝会覆盖先前声明的重复键。
+              def construct_mapping(self, node, deep=False):
+                  values = super().construct_mapping(node, deep=deep)
+                  if len(values) != len(node.value):
+                      raise ValueError("重复键")
+                  return values
+
+
+          def parse(source):
+              return yaml.load(source, Loader=Loader)
+
+
+          def verify(packages, workspace, lock):
+              names = {pkg["name"] for pkg in packages.values()}
+              if len(names) != len(packages) or packages.keys() != lock["importers"].keys():
+                  raise ValueError("包名重复或锁文件的工作区集合不符")
+              catalogs = {"default": workspace.get("catalog", {}), **workspace.get("catalogs", {})}
+
+              def resolve(name, spec):
+                  if not spec.startswith("catalog:"):
+                      return spec
+                  catalog = spec.split(":", 1)[1] or "default"
+                  return catalogs[catalog][name]
+
+              # 处理当前项目的直接包名覆盖和 catalog 引用，不比较已解析的版本号。
+              overrides = {k: resolve(k, v) for k, v in workspace.get("overrides", {}).items()}
+              if overrides != lock.get("overrides", {}):
+                  raise ValueError("锁文件覆盖规则不一致")
+              for folder, pkg in packages.items():
+                  importer = lock["importers"][folder]
+                  for group in ("dependencies", "devDependencies", "optionalDependencies"):
+                      declared = pkg.get(group, {})
+                      locked = importer.get(group, {})
+                      if declared.keys() != locked.keys():
+                          raise ValueError("直接依赖名称或分类不符")
+                      for name, spec in declared.items():
+                          if spec.startswith("workspace:") and name not in names:
+                              raise ValueError("内部包引用无法解析")
+                          if locked[name]["specifier"] != overrides.get(name, spec):
+                              raise ValueError("直接依赖声明与锁文件不一致")
+                          if spec.startswith("catalog:") and name not in overrides:
+                              key = spec.split(":", 1)[1] or "default"
+                              if lock["catalogs"][key][name]["specifier"] != resolve(name, spec):
+                                  raise ValueError("catalog 版本与锁文件不一致")
+
+
+          # 验证空行、注释、紧邻配置、空包和只修改清单版本时的行为。
+          sample = parse("packages:\n  - apps/*\n\n  # 分类\n  - packages/*\ncatalog:\n  vue: ^3\noverrides:\n  vue: 'catalog:'")
+          if sample["packages"] != ["apps/*", "packages/*"]:
+              raise SystemExit("工作区列表回归失败")
+          specs = {"one": "^1", "vue": "catalog:"}
+          pkgs = {".": {"name": "root", "dependencies": specs}, "packages/new": {"name": "empty"}}
+          fixture = parse("importers:\n  .:\n    dependencies:\n      one: {specifier: ^1}\n      vue: {specifier: ^3}\n  packages/new: {}\noverrides:\n  vue: ^3")
+          verify(pkgs, sample, fixture)
+          specs["one"] = "^2"
+          try:
+              verify(pkgs, sample, fixture)
+          except ValueError:
+              pass
+          else:
+              raise SystemExit("未拦截未同步的直接依赖版本")
+          fixture["importers"]["."]["dependencies"]["one"]["specifier"] = "^2"
+          verify(pkgs, sample, fixture)
+          del fixture["importers"]["packages/new"]
+          try:
+              verify(pkgs, sample, fixture)
+          except ValueError:
+              pass
+          else:
+              raise SystemExit("未拦截缺失的空项目")
+
+          try:
+              workspace = parse(Path("pnpm-workspace.yaml").read_text(encoding="utf-8"))
+              lock = parse(Path("pnpm-lock.yaml").read_text(encoding="utf-8"))
+              root = json.loads(Path("package.json").read_text(encoding="utf-8"))
+              if not root["packageManager"].startswith("pnpm@") or lock["lockfileVersion"] != "9.0":
+                  raise ValueError
+              if not all(root["scripts"].get(task) for task in ("build", "test:unit", "check:type")):
+                  raise ValueError
+              packages = {".": root}
+              for pattern in workspace["packages"]:
+                  if not pattern or pattern.startswith(("/", "!")) or ".." in pattern or "**" in pattern:
+                      raise ValueError
+                  for manifest in Path(".").glob(pattern + "/package.json"):
+                      if manifest.resolve() != manifest.absolute():
+                          raise ValueError
+                      packages[manifest.parent.as_posix()] = json.loads(manifest.read_text(encoding="utf-8"))
+              if "apps/web-antd" not in packages:
+                  raise ValueError
+              verify(packages, workspace, lock)
+          except Exception:
+              raise SystemExit("工作区、依赖声明或锁文件校验失败，请在本地核查") from None
+          print(f"已核实 {len(packages)} 个工作区项目及 pnpm 声明一致性")
           PY
